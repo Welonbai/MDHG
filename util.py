@@ -75,13 +75,23 @@ def data_R1(all_sessions, n_node):
 
 class Data():
     def __init__(self, data, all_train, shuffle=False, n_node=None):
-        self.raw = np.asarray(data[0])
+        # Session prefixes are variable-length. Older NumPy versions inferred
+        # an object array here; NumPy 1.24+ requires that intent explicitly.
+        self.raw = np.asarray(data[0], dtype=object)
         adj = data_masks(all_train, n_node)
         R = data_R(all_train, n_node)
         R1 = data_R1(all_train, n_node)
-        self.adjacency = adj.multiply(1.0/adj.sum(axis=0).reshape(1, -1))
-        self.adjacency_T = adj.multiply(1.0/adj.sum(axis=0).reshape(1, -1)).T
-        self.adjacency1 = R1.multiply(1.0/R1.sum(axis=0).reshape(1, -1))
+        adj_degree = np.asarray(adj.sum(axis=0)).reshape(-1)
+        adj_inverse_degree = np.zeros_like(adj_degree, dtype=float)
+        nonzero_degree = adj_degree != 0
+        adj_inverse_degree[nonzero_degree] = 1.0 / adj_degree[nonzero_degree]
+        self.adjacency = adj.multiply(adj_inverse_degree.reshape(1, -1))
+        self.adjacency_T = self.adjacency.T
+        r1_degree = np.asarray(R1.sum(axis=0)).reshape(-1)
+        r1_inverse_degree = np.zeros_like(r1_degree, dtype=float)
+        nonzero_r1_degree = r1_degree != 0
+        r1_inverse_degree[nonzero_r1_degree] = 1.0 / r1_degree[nonzero_r1_degree]
+        self.adjacency1 = R1.multiply(r1_inverse_degree.reshape(1, -1))
         self.adj1 = adj.sum(axis=0).reshape(1, -1)
         self.adj2 = adj.sum(axis=1).reshape(1, -1)
         self.R = R.sum(axis=0).reshape(1, -1)

@@ -69,7 +69,13 @@ class ItemConv(Module):
             H1 = torch.softmax(H1, dim=1)  # shape: [n_node, K]
 
             h = H1.T.mul(adj)  # shape: [n_node, K]
-            h = h.mul(1.0 / torch.sum(h, dim=0))
+            degree = torch.sum(h, dim=0)
+            inverse_degree = torch.zeros_like(degree)
+            nonzero_degree = degree != 0
+            inverse_degree[nonzero_degree] = torch.reciprocal(
+                degree[nonzero_degree]
+            )
+            h = h.mul(inverse_degree)
         
             h = h @ item_embeddings  # shape: [K, emb_size]
             h = H1 @ h  # shape: [n_node, emb_size]
@@ -371,6 +377,7 @@ def _write_indexed_rankings(
     requested_topk,
     n_node,
     expected_count,
+    epoch=None,
 ):
     if int(requested_topk) <= 0:
         raise ValueError('requested_topk must be a positive integer.')
@@ -405,19 +412,53 @@ def _write_indexed_rankings(
             )
     output_path = Path(prediction_output_path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    with output_path.open('w', encoding='utf-8') as handle:
-        json.dump({
+    payload = {
             'topk': effective_topk,
             'requested_topk': int(requested_topk),
             'n_node': int(n_node),
             'rankings': rankings,
-        }, handle)
+    }
+    if epoch is not None:
+        payload['epoch'] = int(epoch)
+    with output_path.open('w', encoding='utf-8') as handle:
+        json.dump(payload, handle)
 
 
-def train_test(model, train_data, test_data, epoch, prediction_output_path=None, requested_topk=50):
-    print('start training: ', datetime.datetime.now())
+def _append_epoch_metrics(path, payload):
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open('a', encoding='utf-8') as handle:
+        handle.write(json.dumps(payload, sort_keys=True) + '\n')
+
+
+def prepare_diagnostic_outputs(epoch_metrics_output_path, per_epoch_prediction_dir):
+    if epoch_metrics_output_path is not None:
+        metrics_path = Path(epoch_metrics_output_path)
+        metrics_path.parent.mkdir(parents=True, exist_ok=True)
+        metrics_path.write_text('', encoding='utf-8')
+    if per_epoch_prediction_dir is not None:
+        prediction_dir = Path(per_epoch_prediction_dir)
+        prediction_dir.mkdir(parents=True, exist_ok=True)
+        for stale_path in prediction_dir.glob('epoch_*_topk.json'):
+            if stale_path.is_file():
+                stale_path.unlink()
+
+
+def train_test(
+    model,
+    train_data,
+    test_data,
+    epoch,
+    prediction_output_path=None,
+    requested_topk=50,
+    epoch_metrics_output_path=None,
+    per_epoch_prediction_dir=None,
+):
+    train_started_at = datetime.datetime.now()
+    print('start training: ', train_started_at)
     total_loss = 0.0
     slices = train_data.generate_batch(model.batch_size)
+    train_batch_count = len(slices)
     for i in tqdm(slices):
         model.zero_grad()
         tar, scores_item, con_loss, loss_item, loss_diff = forward(model, i, train_data, epoch, train=True)
@@ -432,14 +473,29 @@ def train_test(model, train_data, test_data, epoch, prediction_output_path=None,
         metrics['hit%d' % K] = []
         metrics['mrr%d' % K] = []
         metrics['ndcg%d' % K] = []
-    print('start predicting: ', datetime.datetime.now())
+    prediction_started_at = datetime.datetime.now()
+    print('start predicting: ', prediction_started_at)
 
     model.eval()
     slices = test_data.generate_batch(model.batch_size)
-    indexed_rankings = [None] * len(test_data.raw) if prediction_output_path is not None else None
+    test_batch_count = len(slices)
+    should_export_rankings = (
+        prediction_output_path is not None or per_epoch_prediction_dir is not None
+    )
+    indexed_rankings = [None] * len(test_data.raw) if should_export_rankings else None
     effective_topk = min(int(requested_topk), int(model.n_node))
+    all_scores_finite = True
     for i in tqdm(slices):
         tar, scores_item, con_loss, loss_item, loss_diff = forward(model, i, test_data, epoch, train=False)
+        scores_finite = bool(torch.isfinite(scores_item).all().item())
+        all_scores_finite = all_scores_finite and scores_finite
+        if not scores_finite and (
+            epoch_metrics_output_path is not None or indexed_rankings is not None
+        ):
+            raise RuntimeError(
+                'MDHG produced non-finite item scores during diagnostic evaluation; '
+                'refusing to write invalid metrics or top-k rankings.'
+            )
         if indexed_rankings is not None:
             _, topk_indices = torch.topk(scores_item, k=effective_topk, dim=1)
             external_rankings = (topk_indices + 1).detach().cpu().tolist()
@@ -467,7 +523,7 @@ def train_test(model, train_data, test_data, epoch, prediction_output_path=None,
                     metrics['mrr%d' % K].append(0)
                 else:
                     metrics['mrr%d' % K].append(1 / (np.where(prediction == target)[0][0] + 1))
-    if indexed_rankings is not None:
+    if prediction_output_path is not None:
         _write_indexed_rankings(
             prediction_output_path,
             indexed_rankings,
@@ -475,6 +531,45 @@ def train_test(model, train_data, test_data, epoch, prediction_output_path=None,
             n_node=model.n_node,
             expected_count=len(test_data.raw),
         )
+    if per_epoch_prediction_dir is not None:
+        per_epoch_path = (
+            Path(per_epoch_prediction_dir) / ('epoch_%03d_topk.json' % (int(epoch) + 1))
+        )
+        _write_indexed_rankings(
+            per_epoch_path,
+            indexed_rankings,
+            requested_topk=requested_topk,
+            n_node=model.n_node,
+            expected_count=len(test_data.raw),
+            epoch=int(epoch) + 1,
+        )
+    if epoch_metrics_output_path is not None:
+        train_loss_total = float(total_loss)
+        train_loss_mean_per_batch = train_loss_total / max(train_batch_count, 1)
+        metric_payload = {
+            'epoch': int(epoch) + 1,
+            'train_loss': train_loss_total,
+            'train_loss_total': train_loss_total,
+            'train_loss_mean_per_batch': train_loss_mean_per_batch,
+            'effective_topk': int(effective_topk),
+            'requested_topk': int(requested_topk),
+            'n_node': int(model.n_node),
+            'train_batch_count': int(train_batch_count),
+            'test_batch_count': int(test_batch_count),
+            'train_runtime_seconds': float(
+                (prediction_started_at - train_started_at).total_seconds()
+            ),
+            'evaluation_runtime_seconds': float(
+                (datetime.datetime.now() - prediction_started_at).total_seconds()
+            ),
+            'all_scores_finite': bool(all_scores_finite),
+            'metric_scale': 'fraction',
+        }
+        for K in top_K:
+            metric_payload['hit@%d' % K] = float(np.mean(metrics['hit%d' % K]))
+            metric_payload['mrr@%d' % K] = float(np.mean(metrics['mrr%d' % K]))
+            metric_payload['ndcg@%d' % K] = float(np.mean(metrics['ndcg%d' % K]))
+        _append_epoch_metrics(epoch_metrics_output_path, metric_payload)
     return metrics, total_loss
 
 

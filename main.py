@@ -39,6 +39,16 @@ def parse_args():
         default=None,
         help='optional final-epoch top-k JSON output path',
     )
+    parser.add_argument(
+        '--epoch_metrics_output_path',
+        default=None,
+        help='optional per-epoch diagnostic metrics JSONL output path',
+    )
+    parser.add_argument(
+        '--per_epoch_prediction_dir',
+        default=None,
+        help='optional directory for diagnostic per-epoch top-k JSON files',
+    )
     parser.add_argument('--alpha', type=float, default=0.2, help='Alpha for the leaky_relu.')
     return parser.parse_args()
 
@@ -53,7 +63,7 @@ import torch
 from torch import nn
 
 from util import Data
-from model import MDHG, train_test, trans_to_cuda
+from model import MDHG, prepare_diagnostic_outputs, train_test, trans_to_cuda
 
 
 def reset_parameters(model):
@@ -176,6 +186,10 @@ def main():
         init_seed(opt.seed)
 
     data_dir, n_node = resolve_data_dir_and_n_node(opt)
+    prepare_diagnostic_outputs(
+        opt.epoch_metrics_output_path,
+        opt.per_epoch_prediction_dir,
+    )
     train_data, test_data, all_train = load_and_validate_data(data_dir, n_node)
     train_data = Data(train_data, all_train, shuffle=False, n_node=n_node)
     test_data = Data(test_data, all_train, shuffle=False, n_node=n_node)
@@ -204,6 +218,8 @@ def main():
             epoch,
             prediction_output_path=prediction_output_path,
             requested_topk=opt.topk,
+            epoch_metrics_output_path=opt.epoch_metrics_output_path,
+            per_epoch_prediction_dir=opt.per_epoch_prediction_dir,
         )
         for K in top_K:
             metrics['hit%d' % K] = np.mean(metrics['hit%d' % K]) * 100
