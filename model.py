@@ -1,6 +1,8 @@
 import datetime
+import json
 import math
 import numpy as np
+from pathlib import Path
 import torch
 from torch import nn, backends
 from torch.nn import Module, Parameter
@@ -343,7 +345,76 @@ def find_k_largest(K, candidates):
     return ids#,k_largest_scores
 
 
-def train_test(model, train_data, test_data, epoch):
+def _store_indexed_rankings(indexed_rankings, batch_indices, batch_rankings):
+    for sample_index, ranking in zip(batch_indices, batch_rankings):
+        sample_index = int(sample_index)
+        if sample_index < 0 or sample_index >= len(indexed_rankings):
+            raise RuntimeError(
+                'Invalid test sample index %d during top-k export; valid range is [0, %d).'
+                % (sample_index, len(indexed_rankings))
+            )
+        ranking = [int(item) for item in ranking]
+        existing = indexed_rankings[sample_index]
+        if existing is None:
+            indexed_rankings[sample_index] = ranking
+        elif existing != ranking:
+            raise RuntimeError(
+                'Duplicated final-batch rows produced inconsistent predictions for test '
+                'index %d: the repeated index has a different top-k ranking.'
+                % sample_index
+            )
+
+
+def _write_indexed_rankings(
+    prediction_output_path,
+    indexed_rankings,
+    requested_topk,
+    n_node,
+    expected_count,
+):
+    if int(requested_topk) <= 0:
+        raise ValueError('requested_topk must be a positive integer.')
+    if len(indexed_rankings) != int(expected_count):
+        raise RuntimeError(
+            'Top-k prediction storage length does not match the test dataset length: %d != %d.'
+            % (len(indexed_rankings), int(expected_count))
+        )
+    missing = [index for index, ranking in enumerate(indexed_rankings) if ranking is None]
+    if missing:
+        raise RuntimeError(
+            'Top-k prediction export is missing %d test indices; first missing index=%d.'
+            % (len(missing), missing[0])
+        )
+    rankings = list(indexed_rankings)
+    if len(rankings) != int(expected_count):
+        raise RuntimeError(
+            'Top-k prediction count does not match the test dataset length: %d != %d.'
+            % (len(rankings), int(expected_count))
+        )
+    effective_topk = min(int(requested_topk), int(n_node))
+    for row_index, ranking in enumerate(rankings):
+        if len(ranking) != effective_topk:
+            raise RuntimeError(
+                'Top-k ranking length mismatch at test index %d: expected %d, got %d.'
+                % (row_index, effective_topk, len(ranking))
+            )
+        if any(item < 1 or item > n_node for item in ranking):
+            raise RuntimeError(
+                'Top-k ranking at test index %d contains an item outside 1..%d.'
+                % (row_index, n_node)
+            )
+    output_path = Path(prediction_output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open('w', encoding='utf-8') as handle:
+        json.dump({
+            'topk': effective_topk,
+            'requested_topk': int(requested_topk),
+            'n_node': int(n_node),
+            'rankings': rankings,
+        }, handle)
+
+
+def train_test(model, train_data, test_data, epoch, prediction_output_path=None, requested_topk=50):
     print('start training: ', datetime.datetime.now())
     total_loss = 0.0
     slices = train_data.generate_batch(model.batch_size)
@@ -365,8 +436,14 @@ def train_test(model, train_data, test_data, epoch):
 
     model.eval()
     slices = test_data.generate_batch(model.batch_size)
+    indexed_rankings = [None] * len(test_data.raw) if prediction_output_path is not None else None
+    effective_topk = min(int(requested_topk), int(model.n_node))
     for i in tqdm(slices):
         tar, scores_item, con_loss, loss_item, loss_diff = forward(model, i, test_data, epoch, train=False)
+        if indexed_rankings is not None:
+            _, topk_indices = torch.topk(scores_item, k=effective_topk, dim=1)
+            external_rankings = (topk_indices + 1).detach().cpu().tolist()
+            _store_indexed_rankings(indexed_rankings, i, external_rankings)
         scores = trans_to_cpu(scores_item).detach().numpy()
         index = []
         for idd in range(model.batch_size):
@@ -390,6 +467,14 @@ def train_test(model, train_data, test_data, epoch):
                     metrics['mrr%d' % K].append(0)
                 else:
                     metrics['mrr%d' % K].append(1 / (np.where(prediction == target)[0][0] + 1))
+    if indexed_rankings is not None:
+        _write_indexed_rankings(
+            prediction_output_path,
+            indexed_rankings,
+            requested_topk=requested_topk,
+            n_node=model.n_node,
+            expected_count=len(test_data.raw),
+        )
     return metrics, total_loss
 
 
