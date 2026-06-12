@@ -351,7 +351,94 @@ def find_k_largest(K, candidates):
     return ids#,k_largest_scores
 
 
+def _build_evaluation_ownership_masks(slices, expected_count):
+    expected_count = int(expected_count)
+    if expected_count < 0:
+        raise ValueError('expected_count must be non-negative.')
+
+    normalized_slices = []
+    owners = [None] * expected_count
+    for batch_index, batch_indices in enumerate(slices):
+        normalized_indices = np.asarray(batch_indices, dtype=np.int64).reshape(-1)
+        normalized_slices.append(normalized_indices)
+        for row_index, sample_index in enumerate(normalized_indices):
+            sample_index = int(sample_index)
+            if sample_index < 0 or sample_index >= expected_count:
+                raise RuntimeError(
+                    'Invalid test sample index %d while assigning evaluation ownership; '
+                    'valid range is [0, %d).'
+                    % (sample_index, expected_count)
+                )
+            # Data.generate_batch overlaps the tail with the preceding batch.
+            # The last occurrence owns evaluation/export for that sample.
+            owners[sample_index] = (batch_index, row_index)
+
+    missing = [sample_index for sample_index, owner in enumerate(owners) if owner is None]
+    if missing:
+        raise RuntimeError(
+            'Evaluation ownership is missing %d test indices; first missing index=%d.'
+            % (len(missing), missing[0])
+        )
+
+    ownership_masks = []
+    ownership_counts = np.zeros(expected_count, dtype=np.int64)
+    for batch_index, batch_indices in enumerate(normalized_slices):
+        ownership_mask = np.zeros(len(batch_indices), dtype=np.bool_)
+        for row_index, sample_index in enumerate(batch_indices):
+            sample_index = int(sample_index)
+            if owners[sample_index] == (batch_index, row_index):
+                ownership_mask[row_index] = True
+                ownership_counts[sample_index] += 1
+        ownership_masks.append(ownership_mask)
+
+    invalid = np.flatnonzero(ownership_counts != 1)
+    if len(invalid) > 0:
+        sample_index = int(invalid[0])
+        raise RuntimeError(
+            'Evaluation ownership must select each test index exactly once; '
+            'index %d was selected %d times.'
+            % (sample_index, int(ownership_counts[sample_index]))
+        )
+    return ownership_masks
+
+
+def _select_owned_evaluation_rows(batch_indices, ownership_mask, targets, scores):
+    batch_indices = np.asarray(batch_indices, dtype=np.int64).reshape(-1)
+    ownership_mask = np.asarray(ownership_mask, dtype=np.bool_).reshape(-1)
+    batch_size = len(batch_indices)
+    if len(ownership_mask) != batch_size:
+        raise RuntimeError(
+            'Evaluation ownership mask length does not match batch index count: %d != %d.'
+            % (len(ownership_mask), batch_size)
+        )
+    if int(targets.shape[0]) != batch_size or int(scores.shape[0]) != batch_size:
+        raise RuntimeError(
+            'Evaluation batch rows do not match generated batch indices: '
+            'targets=%d scores=%d indices=%d.'
+            % (int(targets.shape[0]), int(scores.shape[0]), batch_size)
+        )
+
+    owned_positions = np.flatnonzero(ownership_mask)
+    owned_positions_tensor = torch.as_tensor(
+        owned_positions,
+        dtype=torch.long,
+        device=scores.device,
+    )
+    return (
+        batch_indices[owned_positions],
+        targets.index_select(0, owned_positions_tensor.to(targets.device)),
+        scores.index_select(0, owned_positions_tensor),
+    )
+
+
 def _store_indexed_rankings(indexed_rankings, batch_indices, batch_rankings):
+    batch_indices = list(batch_indices)
+    batch_rankings = list(batch_rankings)
+    if len(batch_indices) != len(batch_rankings):
+        raise RuntimeError(
+            'Top-k ranking batch length does not match canonical index count: %d != %d.'
+            % (len(batch_rankings), len(batch_indices))
+        )
     for sample_index, ranking in zip(batch_indices, batch_rankings):
         sample_index = int(sample_index)
         if sample_index < 0 or sample_index >= len(indexed_rankings):
@@ -361,14 +448,13 @@ def _store_indexed_rankings(indexed_rankings, batch_indices, batch_rankings):
             )
         ranking = [int(item) for item in ranking]
         existing = indexed_rankings[sample_index]
-        if existing is None:
-            indexed_rankings[sample_index] = ranking
-        elif existing != ranking:
+        if existing is not None:
             raise RuntimeError(
-                'Duplicated final-batch rows produced inconsistent predictions for test '
-                'index %d: the repeated index has a different top-k ranking.'
+                'Canonical evaluation ownership produced a duplicate top-k ranking for '
+                'test index %d.'
                 % sample_index
             )
+        indexed_rankings[sample_index] = ranking
 
 
 def _write_indexed_rankings(
@@ -479,14 +565,23 @@ def train_test(
     model.eval()
     slices = test_data.generate_batch(model.batch_size)
     test_batch_count = len(slices)
+    ownership_masks = _build_evaluation_ownership_masks(slices, len(test_data.raw))
     should_export_rankings = (
         prediction_output_path is not None or per_epoch_prediction_dir is not None
     )
     indexed_rankings = [None] * len(test_data.raw) if should_export_rankings else None
     effective_topk = min(int(requested_topk), int(model.n_node))
     all_scores_finite = True
-    for i in tqdm(slices):
+    evaluated_sample_count = 0
+    for i, ownership_mask in tqdm(zip(slices, ownership_masks), total=len(slices)):
         tar, scores_item, con_loss, loss_item, loss_diff = forward(model, i, test_data, epoch, train=False)
+        owned_indices, tar, scores_item = _select_owned_evaluation_rows(
+            i,
+            ownership_mask,
+            tar,
+            scores_item,
+        )
+        evaluated_sample_count += len(owned_indices)
         scores_finite = bool(torch.isfinite(scores_item).all().item())
         all_scores_finite = all_scores_finite and scores_finite
         if not scores_finite and (
@@ -499,10 +594,10 @@ def train_test(
         if indexed_rankings is not None:
             _, topk_indices = torch.topk(scores_item, k=effective_topk, dim=1)
             external_rankings = (topk_indices + 1).detach().cpu().tolist()
-            _store_indexed_rankings(indexed_rankings, i, external_rankings)
+            _store_indexed_rankings(indexed_rankings, owned_indices, external_rankings)
         scores = trans_to_cpu(scores_item).detach().numpy()
         index = []
-        for idd in range(model.batch_size):
+        for idd in range(len(owned_indices)):
             index.append(find_k_largest(50, scores[idd]))
         index = np.array(index)
         tar = trans_to_cpu(tar).detach().numpy()
@@ -523,6 +618,25 @@ def train_test(
                     metrics['mrr%d' % K].append(0)
                 else:
                     metrics['mrr%d' % K].append(1 / (np.where(prediction == target)[0][0] + 1))
+    if evaluated_sample_count != len(test_data.raw):
+        raise RuntimeError(
+            'Canonical evaluation row count does not match the test dataset length: %d != %d.'
+            % (evaluated_sample_count, len(test_data.raw))
+        )
+    for K in top_K:
+        for metric_name in ('hit', 'mrr', 'ndcg'):
+            metric_count = len(metrics['%s%d' % (metric_name, K)])
+            if metric_count != len(test_data.raw):
+                raise RuntimeError(
+                    '%s metric accumulation at K=%d did not use every canonical test row '
+                    'exactly once: %d != %d.'
+                    % (
+                        metric_name.upper(),
+                        K,
+                        metric_count,
+                        len(test_data.raw),
+                    )
+                )
     if prediction_output_path is not None:
         _write_indexed_rankings(
             prediction_output_path,
@@ -556,6 +670,7 @@ def train_test(
             'n_node': int(model.n_node),
             'train_batch_count': int(train_batch_count),
             'test_batch_count': int(test_batch_count),
+            'evaluated_sample_count': int(evaluated_sample_count),
             'train_runtime_seconds': float(
                 (prediction_started_at - train_started_at).total_seconds()
             ),
