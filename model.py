@@ -502,6 +502,8 @@ def _write_indexed_rankings(
             'topk': effective_topk,
             'requested_topk': int(requested_topk),
             'n_node': int(n_node),
+            'test_count': int(expected_count),
+            'prediction_count': len(rankings),
             'rankings': rankings,
     }
     if epoch is not None:
@@ -526,6 +528,9 @@ def prepare_diagnostic_outputs(epoch_metrics_output_path, per_epoch_prediction_d
         prediction_dir = Path(per_epoch_prediction_dir)
         prediction_dir.mkdir(parents=True, exist_ok=True)
         for stale_path in prediction_dir.glob('epoch_*_topk.json'):
+            if stale_path.is_file():
+                stale_path.unlink()
+        for stale_path in prediction_dir.glob('epoch_*_predictions.json'):
             if stale_path.is_file():
                 stale_path.unlink()
 
@@ -647,7 +652,8 @@ def train_test(
         )
     if per_epoch_prediction_dir is not None:
         per_epoch_path = (
-            Path(per_epoch_prediction_dir) / ('epoch_%03d_topk.json' % (int(epoch) + 1))
+            Path(per_epoch_prediction_dir)
+            / ('epoch_%03d_predictions.json' % (int(epoch) + 1))
         )
         _write_indexed_rankings(
             per_epoch_path,
