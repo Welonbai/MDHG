@@ -29,9 +29,9 @@ class ItemConv(Module):
         super(ItemConv, self).__init__()
         self.emb_size = emb_size
         self.layers = layers
-        self.w_item = {}
-        self.w_i1 = {}
-        self.w_i2 = {}
+        self.w_item = nn.ModuleDict()
+        self.w_i1 = nn.ModuleDict()
+        self.w_i2 = nn.ModuleDict()
         self.dropout = nn.Dropout(p=dropout)
         self.k1 = K1
         self.k2 = K2
